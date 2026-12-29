@@ -99,7 +99,8 @@
   const LIVE_TTL     = 12 * HOUR;  // 찾은 영상 ID (사용 전 방송 중인지 다시 확인)
   const CHANNEL_TTL  = 30 * DAY;   // 핸들 → UC ID (거의 바뀌지 않음)
   const SNAPSHOT_TTL = 2 * MIN;    // 채널의 라이브 목록: 같은 채널 캠을 연달아 해석할 때 재사용 (force=1 포함)
-  const SEARCH_TTL   = 30 * MIN;   // search 결과 ID: 하루 100회 한도라 아껴 쓴다 (force=1 포함, 사용 전 재확인)
+  const SEARCH_TTL   = 30 * MIN;   // search 결과 ID: 하루 100회 한도라 아껴 쓴다 (사용 전 재확인)
+  const SEARCH_TTL_FORCE = 2 * MIN; // force=1(지도의 갱신)일 때는 이보다 오래된 search 결과를 쓰지 않는다
   const FETCH_TIMEOUT = 10 * 1000;
   const FB_TIMEOUT    = 4 * 1000;
   const UC_RE = /^UC[\w-]{22}$/;
@@ -407,8 +408,9 @@
   async function getLiveFromSearch(channelId, q) {
     const label = q ? '키워드 search' : 'search';
     const cacheKey = 'yt_srch_' + channelId + (q ? '_q_' + norm(q) : '');
-    let ids = debugMode ? null : getCache(cacheKey);
-    const reused = !!ids;
+    const saved = debugMode ? null : getCache(cacheKey);
+    const reused = !!saved && Date.now() - saved.ts < (forceRefresh ? SEARCH_TTL_FORCE : SEARCH_TTL);
+    let ids = reused ? saved.ids : null;
     if (!ids) {
       const d = await yt('search', {
         part: 'snippet', eventType: 'live', type: 'video', maxResults: 50,
@@ -418,7 +420,7 @@
       ids = (d.items || [])
         .filter(v => v.id && v.id.videoId && (!q || (v.snippet && v.snippet.channelId === channelId)))
         .map(v => v.id.videoId);
-      setCache(cacheKey, ids, SEARCH_TTL);
+      setCache(cacheKey, { ids, ts: Date.now() }, SEARCH_TTL);
     }
     // search 결과에는 종료 여부/시청자 정보가 없어서 videos.list로 보강 (1 quota)
     const out = (await fetchVideos(ids)).filter(isRealLive).map(toItem);
@@ -605,7 +607,7 @@
     const hasHit = () => lives.some(matches);
     async function step(name, fn) {
       try { lives = mergeLives(lives, await fn()); }
-      catch (e) { errors.push(e); dbg(name + ' 실패: ' + e.message); }
+      catch (e) { e.step = name; errors.push(e); dbg(name + ' 실패: ' + e.message); }
     }
     if (SCAN_COUNT > 0) {
       // 키워드 없이 들어온 경우엔 중간에 멈추지 않고 전부 훑어서 제목 목록을 보여줌
@@ -623,7 +625,10 @@
     // 4) 결과 없음: 에러가 있었다면 "라이브 없음"이 아니라 에러를 보여준다
     if (!hits.length) {
       dbg('못 찾음 → 더 깊이: &scan=100 (느림/quota 소모), 확실한 지정: &video=영상ID');
-      if (errors.length) {
+      // search 한도만 소진되고 최근 영상은 정상 확인한 경우는 "라이브 없음"으로 답한다.
+      // (quota로 답하면 지도가 24시간 동안 다시 확인하지 않아, 새로 시작한 방송도 놓친다)
+      const searchOnly = errors.length > 0 && SCAN_COUNT > 0 && errors.every(e => e.quota && e.step !== 'uploads');
+      if (errors.length && !searchOnly) {
         const err = new Error(errors.map(e => e.message).join(' | '));
         err.quota = errors.some(e => e.quota);
         throw err;
@@ -631,9 +636,10 @@
       // 지도 해석용(json)은 엉뚱한 캠이 저장되지 않도록 절대 다른 라이브로 넘어가지 않음
       if (lives.length && fallbackOpen && !jsonMode) { goToVideo(lives[0].id); return; }
       showNoLive(
-        !lives.length ? channelParam + ' 채널에 진행 중인 라이브가 없습니다.'
+        (!lives.length ? channelParam + ' 채널에 진행 중인 라이브가 없습니다.'
           : keywordParam ? `"${keywordParam}" 키워드에 맞는 라이브가 없습니다.`
-          : '제외 조건에 맞는 라이브가 없습니다.',
+          : '제외 조건에 맞는 라이브가 없습니다.') +
+        (searchOnly ? ' (오늘 검색 한도가 소진되어 최근 영상만 확인했습니다)' : ''),
         lives
       );
       return;

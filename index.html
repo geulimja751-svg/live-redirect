@@ -3,7 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex">
   <title>라이브 연결 중...</title>
+  <link rel="preconnect" href="https://www.googleapis.com" crossorigin>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
@@ -71,12 +73,10 @@
     .retry-btn {
       display:inline-block; margin-top:16px; margin-right:8px; padding:8px 20px;
       background:#1e1e1e; border:1px solid #333; border-radius:6px;
-      color:#ccc; font-size:12px; cursor:pointer; text-decoration:none;
+      color:#ccc; font:inherit; font-size:12px; cursor:pointer; text-decoration:none;
     }
     .retry-btn:hover { background:#2a2a2a; }
   </style>
-  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 </head>
 <body>
 <div class="container" id="uiRoot">
@@ -85,25 +85,30 @@
   <div id="main"></div>
 </div>
 <script>
-  // ⚠️ 새로 발급한 키를 넣으세요. (Cloud Console에서 HTTP 리퍼러 + YouTube Data API v3 제한 필수)
+  // ⚠️ 공개 페이지라 키가 그대로 보입니다. Cloud Console에서 HTTP 리퍼러 + YouTube Data API v3 제한 필수
   const API_KEY = 'AIzaSyBbGHS7EXSuj1t9V187FIr1flIfDMec3xA';
 
-  // ===== Firebase (지도와 동일한 프로젝트, channelIds만 사용) =====
-  const firebaseConfig = {
-    apiKey: "AIzaSyCAFEyCv7sOXTt1A98Q1tezWNfrnvBJ2K4",
-    authDomain: "livecamdb.firebaseapp.com",
-    projectId: "livecamdb",
-    storageBucket: "livecamdb.firebasestorage.app",
-    messagingSenderId: "898695223064",
-    appId: "1:898695223064:web:eb2f1e3cb388aa4fa2b06d",
-    measurementId: "G-3LPSV6SZGT"
-  };
-  firebase.initializeApp(firebaseConfig);
-  const db = firebase.firestore();
-  const CHANNEL_IDS_DOC = db.collection('livecam').doc('channelIds');
+  // ===== Firestore (지도와 같은 프로젝트, livecam/channelIds 문서만 사용) =====
+  // 필드 하나만 읽으면 되므로 SDK 대신 REST로 호출한다.
+  const FB_API_KEY = 'AIzaSyCAFEyCv7sOXTt1A98Q1tezWNfrnvBJ2K4';
+  const FB_CHANNEL_DOC =
+    'https://firestore.googleapis.com/v1/projects/livecamdb/databases/(default)/documents/livecam/channelIds';
 
+  // ===== 설정 =====
+  const MIN = 60 * 1000, HOUR = 60 * MIN, DAY = 24 * HOUR;
+  const LIVE_TTL     = 12 * HOUR;  // 찾은 영상 ID (사용 전 방송 중인지 다시 확인)
+  const CHANNEL_TTL  = 30 * DAY;   // 핸들 → UC ID (거의 바뀌지 않음)
+  const SNAPSHOT_TTL = 2 * MIN;    // 채널의 라이브 목록: 같은 채널 캠을 연달아 해석할 때 재사용 (force=1 포함)
+  const SEARCH_TTL   = 30 * MIN;   // search 결과 ID: 하루 100회 한도라 아껴 쓴다 (사용 전 재확인)
+  const SEARCH_TTL_FORCE = 2 * MIN; // force=1(지도의 갱신)일 때는 이보다 오래된 search 결과를 쓰지 않는다
+  const FETCH_TIMEOUT = 10 * 1000;
+  const FB_TIMEOUT    = 4 * 1000;
+  const UC_RE = /^UC[\w-]{22}$/;
+
+  // ===== URL 파라미터 =====
   const params = new URLSearchParams(location.search);
-  const channelParam = params.get('channel') || '';
+  const flag = name => params.get(name) === '1' || params.get(name) === 'true';
+  const channelParam = (params.get('channel') || '').trim();
   // keyword에 인코딩 안 된 '#'이 들어가면 브라우저가 뒤쪽을 hash로 잘라버림
   // (예: keyword=#道頓堀 #ライブカメラ → keyword='' + hash='#道頓堀 #ライブカメラ') → 복구
   let rawKeyword = params.get('keyword') || '';
@@ -112,649 +117,560 @@
     catch (_) { rawKeyword = location.hash; }
   }
   const keywordParam = rawKeyword.toLowerCase().trim();
+  const excludeParam = (params.get('exclude') || '').toLowerCase().trim();
   // &any=1 : 키워드 없이도 아무 라이브나 자동 선택 허용 (기본은 키워드 필수)
-  const anyMode = params.get('any') === '1' || params.get('any') === 'true';
+  const anyMode = flag('any');
   // &pick=latest : 여러 개가 걸리면 목록 대신 "가장 진짜 같은 최신 라이브"를 자동 선택
   const pickLatest = params.get('pick') === 'latest';
-  // &fallback=1 : 키워드에 맞는 라이브가 없을 때, 이 채널의 다른 라이브(가장 진짜 같은 것)를 자동으로 열기
-  //               (기본은 목록만 보여주고 클릭해서 열기. 지도 해석용 format=json 에서는 절대 적용 안 됨)
-  const fallbackOpen = params.get('fallback') === '1' || params.get('fallback') === 'true';
-  const excludeParam = (params.get('exclude') || '').toLowerCase().trim();
-  const embedMode = params.get('embed') === '1' || params.get('embed') === 'true';
+  // &fallback=1 : 키워드에 맞는 라이브가 없을 때, 이 채널의 다른 라이브를 자동으로 열기
+  //               (지도 해석용 format=json 에서는 절대 적용 안 됨)
+  const fallbackOpen = flag('fallback');
+  const embedMode = flag('embed');
   const jsonMode = params.get('format') === 'json';
-  const forceRefresh = params.get('force') === '1' || params.get('force') === 'true';
-  const debugMode = params.get('debug') === '1' || params.get('debug') === 'true';
+  const forceRefresh = flag('force');
+  // &debug=1 : 로그 표시 + 목록/search 캐시 무시
+  const debugMode = flag('debug');
   // &video=영상ID : 방송 중이면 이 영상을 최우선으로 사용 (가장 확실, quota 1)
-  const videoParam = (params.get('video') || '').trim();
-  // &scan=개수 : 최근 업로드 몇 개의 방송 상태를 확인할지. 기본 20 (1회 요청), 0 = 스캔 안 함
-  // 더 깊게 찾으려면 &scan=100 처럼 직접 지정 (느리고 quota 소모)
+  const videoRaw = (params.get('video') || '').trim();
+  const videoParam = /^[\w-]{11}$/.test(videoRaw) ? videoRaw : '';
+  // &scan=개수 : 최근 업로드 몇 개의 방송 상태를 확인할지. 기본 50, 0 = 스캔 안 함
+  // 1~50개는 quota가 같으므로(요청당 과금) 기본을 최대치인 50으로 둔다. 더 깊게는 &scan=100
   const scanRaw = parseInt(params.get('scan'), 10);
-  const SCAN_COUNT = Number.isFinite(scanRaw) ? Math.min(Math.max(scanRaw, 0), 1000) : 20;
+  const SCAN_COUNT = Number.isFinite(scanRaw) ? Math.min(Math.max(scanRaw, 0), 1000) : 50;
+
+  const mainEl = document.getElementById('main');
   if (jsonMode) {
     document.getElementById('uiRoot').style.display = 'none';
     document.title = 'json';
-  }
-  document.getElementById('channel-name').textContent =
-    channelParam +
-    (keywordParam ? ' · ' + keywordParam : '') +
-    (excludeParam ? ' · 제외:' + excludeParam : '') +
-    (embedMode ? ' · embed' : '') +
-    (jsonMode ? ' · json' : '');
-  const mainEl = document.getElementById('main');
-  if (!jsonMode) {
+  } else {
+    document.getElementById('channel-name').textContent =
+      (channelParam || videoParam) +
+      (keywordParam ? ' · ' + keywordParam : '') +
+      (excludeParam ? ' · 제외:' + excludeParam : '') +
+      (embedMode ? ' · embed' : '');
     mainEl.innerHTML = '<div class="spinner"></div><div class="loading-text" style="margin-top:16px">라이브 찾는 중...</div>';
   }
-  const CACHE_TTL = 12 * 60 * 60 * 1000;
+
   // ---------- 유틸 ----------
   function escHtml(s) {
     return String(s == null ? '' : s)
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
   // 비교용 정규화: NFKC(전각↔반각 통일) + 소문자 + 모든 공백 제거
   // 예: "ＬＩＶＥ" = "LIVE", "ﾗｲﾌﾞ" = "ライブ", 띄어쓰기 차이 무시
   function norm(s) {
-    let t = String(s || '');
-    try { t = t.normalize('NFKC'); } catch (_) {}
-    return t.toLowerCase().replace(/\s+/g, '');
+    return String(s || '').normalize('NFKC').toLowerCase().replace(/\s+/g, '');
   }
-  // 무시된 방송 기록 (debug=1 화면에 표시)
-  const ignoredUpcoming = [];  // 예정(시작 전) 방송
-  const ignoredEnded = [];     // 'live'로 표시되지만 종료된 방송
   function fmtTime(t) {
     const d = new Date(t);
     if (isNaN(d.getTime())) return '';
     return d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   }
+  const ignoredUpcoming = [];  // 무시한 예정 방송 (debug=1 화면에 표시)
+  const ignoredEnded = [];     // 'live'로 표시되지만 종료된 방송
   const debugLog = [];
   function dbg(msg) {
     debugLog.push(msg);
     console.log('[live]', msg);
-  }
-  // ---------- 라이브 판별 / 정렬 ----------
-  // liveBroadcastContent가 'live'여도 이미 종료된 방송(actualEndTime 있음)은 제외
-  function isRealLive(x) {
-    if (!x || !x.snippet) return false;
-    if (x.snippet.liveBroadcastContent !== 'live') return false;
-    const d = x.liveStreamingDetails || {};
-    return !d.actualEndTime;
-  }
-  function toLiveItem(x) {
-    return { id: { videoId: x.id }, snippet: x.snippet, live: x.liveStreamingDetails || {} };
-  }
-  function viewersOf(v) {
-    const raw = v.live && v.live.concurrentViewers;
-    if (raw == null || raw === '') return null;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : null;
-  }
-  function startOf(v) {
-    const t = Date.parse(v.live && v.live.actualStartTime);
-    return Number.isFinite(t) ? t : 0;
-  }
-  // 시청자 수가 잡히는 것 우선, 그다음 가장 최근에 시작한 것 우선
-  function rankSort(a, b) {
-    const ha = viewersOf(a) != null ? 1 : 0;
-    const hb = viewersOf(b) != null ? 1 : 0;
-    if (ha !== hb) return hb - ha;
-    return startOf(b) - startOf(a);
-  }
-  function liveMeta(v) {
-    const parts = [];
-    const st = startOf(v);
-    if (st) parts.push('시작 ' + new Date(st).toLocaleString('ko-KR', {
-      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
-    }));
-    const n = viewersOf(v);
-    parts.push(n != null ? '시청 ' + n.toLocaleString('ko-KR') + '명' : '시청자 정보 없음');
-    return parts.join(' · ');
-  }
-  function describe(v) {
-    return (v.snippet && v.snippet.title || '') + '  [' + liveMeta(v) + ']';
   }
   function getCache(key) {
     try {
       const raw = localStorage.getItem(key);
       if (!raw) return null;
       const { data, expire } = JSON.parse(raw);
-      if (Date.now() > expire) {
-        localStorage.removeItem(key);
-        return null;
-      }
+      if (!(Date.now() < expire)) { localStorage.removeItem(key); return null; }
       return data;
-    } catch {
-      return null;
+    } catch (_) { return null; }
+  }
+  function setCache(key, data, ttl) {
+    try { localStorage.setItem(key, JSON.stringify({ data, expire: Date.now() + ttl })); } catch (_) {}
+  }
+  function dropCache(key) {
+    try { localStorage.removeItem(key); } catch (_) {}
+  }
+
+  // ---------- 네트워크 (에러를 숨기지 않음) ----------
+  async function fetchJson(url, options, timeout) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    try {
+      const res = await fetch(url, { ...options, signal: ctrl.signal });
+      let data;
+      try { data = await res.json(); }
+      catch (e) {
+        if (ctrl.signal.aborted) throw e;
+        throw new Error('응답을 해석할 수 없습니다 (HTTP ' + res.status + ')');
+      }
+      return { status: res.status, data };
+    } catch (e) {
+      if (ctrl.signal.aborted) throw new Error('응답 시간 초과 (' + timeout / 1000 + '초)');
+      throw e;
+    } finally {
+      clearTimeout(timer);
     }
   }
-  function setCache(key, data) {
-    try {
-      localStorage.setItem(key, JSON.stringify({
-        data,
-        expire: Date.now() + CACHE_TTL
-      }));
-    } catch {}
-  }
-  // ---------- API 헬퍼 (에러를 숨기지 않음) ----------
   async function yt(path, query) {
     const url = 'https://www.googleapis.com/youtube/v3/' + path + '?' +
       new URLSearchParams({ ...query, key: API_KEY });
-    const res = await fetch(url);
-    let d;
-    try {
-      d = await res.json();
-    } catch {
-      throw new Error('[' + path + '] 응답을 해석할 수 없습니다 (HTTP ' + res.status + ')');
-    }
-    if (d.error) {
-      const reason = (d.error.errors && d.error.errors[0] && d.error.errors[0].reason) || '';
-      const err = new Error('[' + path + '] ' + d.error.code + ' ' + reason + ': ' + d.error.message);
+    let r;
+    try { r = await fetchJson(url, {}, FETCH_TIMEOUT); }
+    catch (e) { throw new Error('[' + path + '] ' + e.message); }
+    const er = r.data && r.data.error;
+    if (er) {
+      const reason = (er.errors && er.errors[0] && er.errors[0].reason) || '';
+      const err = new Error('[' + path + '] ' + er.code + ' ' + reason + ': ' + er.message);
       err.reason = reason;
+      err.quota = er.code === 429 || /quota|LimitExceeded/i.test(reason);
       throw err;
     }
-    return d;
+    return r.data || {};
   }
-  function respondJson(obj) {
-    const body = JSON.stringify(obj);
-    if (window.parent && window.parent !== window) {
-      window.parent.postMessage({
-        type: 'live-redirect-result',
-        ...obj
-      }, '*');
-    }
-    document.open();
-    document.write(body);
-    document.close();
+
+  // ---------- 라이브 판별 / 정렬 ----------
+  // 내부에서 쓰는 라이브 항목: { id, title, thumb, start(ms|0), viewers(숫자|null) }
+  // liveBroadcastContent가 'live'여도 이미 종료된 방송(actualEndTime 있음)은 제외
+  function isRealLive(x) {
+    return !!(x && x.snippet) && x.snippet.liveBroadcastContent === 'live' &&
+      !(x.liveStreamingDetails && x.liveStreamingDetails.actualEndTime);
   }
-  function goToVideo(videoId) {
-    if (jsonMode) {
-      respondJson({ ok: true, videoId, cached: false });
-      return;
-    }
-    if (embedMode) {
-      location.replace(
-        'https://www.youtube.com/embed/' + videoId +
-        '?autoplay=1&mute=1&playsinline=1&rel=0'
-      );
-      return;
-    }
-    const webUrl = 'https://www.youtube.com/watch?v=' + videoId + '&autoplay=1';
-    const appUrl = 'vnd.youtube://' + videoId;
-    if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
-      const start = Date.now();
-      setTimeout(() => {
-        if (Date.now() - start < 2000) location.href = webUrl;
-      }, 1500);
-      location.href = appUrl;
-    } else {
-      location.href = webUrl;
-    }
+  function toItem(x) {
+    const d = x.liveStreamingDetails || {};
+    const th = x.snippet.thumbnails;
+    const n = d.concurrentViewers == null || d.concurrentViewers === '' ? NaN : Number(d.concurrentViewers);
+    return {
+      id: x.id,
+      title: x.snippet.title || '',
+      thumb: (th && th.medium && th.medium.url) || '',
+      start: Date.parse(d.actualStartTime) || 0,
+      viewers: Number.isFinite(n) ? n : null
+    };
   }
-  // ---------- 채널 ID (Firebase + localStorage 캐시) ----------
-  function normalizeHandle(input) {
-    let h = String(input || '').trim();
-    if (h.startsWith('@')) h = h.slice(1);
-    return h.toLowerCase();
+  async function fetchVideos(ids) {
+    if (!ids.length) return [];
+    const d = await yt('videos', {
+      part: 'snippet,liveStreamingDetails',
+      id: ids.join(','),
+      fields: 'items(id,snippet(title,liveBroadcastContent,thumbnails/medium/url),liveStreamingDetails)'
+    });
+    return d.items || [];
   }
+  // 방송 중이면 항목, 아니면 null. 에러(quota 등)는 "종료"로 오판하지 않고 위로 던진다
+  async function fetchIfLive(videoId) {
+    const x = (await fetchVideos([videoId]))[0];
+    return isRealLive(x) ? toItem(x) : null;
+  }
+  // 시청자 수가 잡히는 것 우선, 그다음 가장 최근에 시작한 것 우선
+  function rankSort(a, b) {
+    const ha = a.viewers != null ? 1 : 0, hb = b.viewers != null ? 1 : 0;
+    return hb - ha || b.start - a.start;
+  }
+  function liveMeta(v) {
+    return (v.start ? '시작 ' + fmtTime(v.start) + ' · ' : '') +
+      (v.viewers != null ? '시청 ' + v.viewers.toLocaleString('ko-KR') + '명' : '시청자 정보 없음');
+  }
+  const describe = v => v.title + '  [' + liveMeta(v) + ']';
+  function mergeLives(base, extra) {
+    const seen = new Set(base.map(v => v.id));
+    return base.concat(extra.filter(v => !seen.has(v.id)));
+  }
+
+  // ---------- 필터 ----------
+  const keywordN = norm(keywordParam);
+  const excludesN = excludeParam.split(',').map(norm).filter(Boolean);
+  function matches(v) {
+    const t = norm(v.title);
+    return (!keywordN || t.includes(keywordN)) && !excludesN.some(ex => t.includes(ex));
+  }
+
+  // ---------- 채널 ID (localStorage → Firestore → YouTube API) ----------
+  // '@핸들', '핸들', 'UC...', 'https://www.youtube.com/@핸들' 모두 허용
+  function cleanChannel(input) {
+    const m = input.match(/youtube\.com\/(?:channel\/|c\/|user\/)?([^/?#]+)/i);
+    let c = m ? m[1] : input;
+    if (m) { try { c = decodeURIComponent(c); } catch (_) {} }
+    return c.replace(/^@/, '');
+  }
+  const channelName = cleanChannel(channelParam);
+  const channelUrl = 'https://www.youtube.com/' +
+    (UC_RE.test(channelName) ? 'channel/' : '@') + encodeURIComponent(channelName);
+
+  // Firestore 필드 경로: 한글·일본어·'-'·'.'가 들어간 핸들도 되도록 백틱으로 감싼다
+  const fbFieldPath = key => '`' + key.replace(/\\/g, '\\\\').replace(/`/g, '\\`') + '`';
 
   async function getChannelIdFromFirebase(handleKey) {
     try {
-      const snap = await CHANNEL_IDS_DOC.get();
-      if (!snap.exists) return null;
-      const data = snap.data() || {};
-      const uc = data[handleKey];
-      if (uc && /^UC[\w-]{22}$/.test(uc)) return uc;
-      return null;
+      const q = new URLSearchParams({ 'mask.fieldPaths': fbFieldPath(handleKey), key: FB_API_KEY });
+      const r = await fetchJson(FB_CHANNEL_DOC + '?' + q, {}, FB_TIMEOUT);
+      if (r.data.error) throw new Error(r.status + ' ' + r.data.error.message);
+      const f = r.data.fields && r.data.fields[handleKey];
+      return f && UC_RE.test(f.stringValue) ? f.stringValue : null;
     } catch (e) {
       dbg('Firebase channelIds 조회 실패: ' + e.message);
       return null;
     }
   }
-
   async function saveChannelIdToFirebase(handleKey, ucId) {
     try {
-      await CHANNEL_IDS_DOC.set({ [handleKey]: ucId }, { merge: true });
+      // updateMask로 이 필드만 바꾼다 (다른 채널 값은 그대로)
+      const q = new URLSearchParams({ 'updateMask.fieldPaths': fbFieldPath(handleKey), key: FB_API_KEY });
+      const r = await fetchJson(FB_CHANNEL_DOC + '?' + q, {
+        method: 'PATCH',
+        keepalive: true, // 바로 페이지를 떠나거나 iframe이 제거돼도 저장이 끝나게
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: { [handleKey]: { stringValue: ucId } } })
+      }, FB_TIMEOUT);
+      if (r.data.error) throw new Error(r.status + ' ' + r.data.error.message);
       dbg('Firebase에 UC 저장: ' + handleKey + ' → ' + ucId);
     } catch (e) {
       dbg('Firebase channelIds 저장 실패: ' + e.message);
     }
   }
+  async function getChannelId() {
+    if (UC_RE.test(channelName)) return channelName;
+    const handleKey = channelName.toLowerCase();
+    const cacheKey = 'yt_ch_' + handleKey;
 
-  async function getChannelId(input) {
-    // 이미 UC... 형식이면 API 호출 불필요
-    if (/^UC[\w-]{22}$/.test(input)) return input;
+    const local = getCache(cacheKey);
+    if (UC_RE.test(local || '')) { dbg('채널 ID localStorage 캐시: ' + local); return local; }
 
-    const handleKey = normalizeHandle(input);
-    const localCacheKey = 'yt_ch_' + handleKey;
-
-    // 1) localStorage
-    const localCached = getCache(localCacheKey);
-    if (localCached && /^UC[\w-]{22}$/.test(localCached)) {
-      dbg('채널 ID localStorage 캐시: ' + localCached);
-      return localCached;
-    }
-
-    // 2) Firebase
     const fromFb = await getChannelIdFromFirebase(handleKey);
     if (fromFb) {
-      setCache(localCacheKey, fromFb);
+      setCache(cacheKey, fromFb, CHANNEL_TTL);
       dbg('채널 ID Firebase 캐시: ' + fromFb);
       return fromFb;
     }
 
-    // 3) YouTube API
-    const h = input.startsWith('@') ? input.slice(1) : input;
-    const d = await yt('channels', { part: 'id', forHandle: h });
-    if (d.items && d.items.length > 0) {
-      const id = d.items[0].id;
-      setCache(localCacheKey, id);
-      // 비동기로 저장 (응답 지연 방지)
-      saveChannelIdToFirebase(handleKey, id);
-      dbg('채널 ID API 조회 후 저장: ' + id);
-      return id;
-    }
-    throw new Error('채널을 찾을 수 없습니다: ' + input);
+    const d = await yt('channels', { part: 'id', forHandle: channelName, fields: 'items/id' });
+    const id = d.items && d.items[0] && d.items[0].id;
+    if (!id) throw new Error('채널을 찾을 수 없습니다: ' + channelParam);
+    setCache(cacheKey, id, CHANNEL_TTL);
+    saveChannelIdToFirebase(handleKey, id); // 기다리지 않음 (응답 지연 방지)
+    dbg('채널 ID API 조회 후 저장: ' + id);
+    return id;
   }
-  // ---------- 라이브 여부 확인 ----------
-  // 에러(quota 등)는 "종료"로 오판하지 않고 위로 던진다
-  async function isStillLive(videoId) {
-    const d = await yt('videos', { part: 'snippet,liveStreamingDetails', id: videoId });
-    if (!d.items || d.items.length === 0) return false;
-    return isRealLive(d.items[0]);
-  }
-  // ---------- 방법 1 (싸다): 업로드 재생목록 + videos.list ----------
-  // 페이지(50개)마다 videos.list로 확인하고, 조건에 맞는 라이브를 찾으면 바로 중단
-  // 최근 SCAN_COUNT개(기본 20)만 확인. 50개당 약 2 quota
+
+  // ---------- 방법 1 (싸다): 업로드 재생목록 + videos.list, 50개당 약 2 quota ----------
+  // 제목이 아니라 "방송 상태"로 판별. 조건에 맞는 라이브를 찾으면 바로 중단
   async function getLiveFromUploads(channelId, matchFn) {
-    const uploadsId = 'UU' + channelId.slice(2);
+    const snapKey = 'yt_snap_' + channelId;
+    const snap = debugMode ? null : getCache(snapKey);
+    if (snap && ((matchFn && snap.lives.some(matchFn)) || (snap.full && snap.scan >= SCAN_COUNT))) {
+      dbg('채널 라이브 목록 재사용: ' + snap.lives.length + '개');
+      return snap.lives;
+    }
     const lives = [];
-    let pageToken;
-    let scanned = 0;
-    let pages = 0;
-    let nUpcoming = 0;   // 예정(아직 시작 전) 방송
-    let nEnded = 0;      // 'live'로 표시되지만 종료 시각이 있는 방송
-    let nNormal = 0;     // 일반 영상/종료된 방송 (liveBroadcastContent = none)
-    // 제목이 아니라 "방송 상태"로 판별 (videos.list 1 quota / 50개)
-    function processVideos(v) {
-      for (const x of (v.items || [])) {
+    let scanned = 0, pages = 0, nNormal = 0, full = true;
+    function processVideos(items) {
+      for (const x of items) {
         const st = x.snippet && x.snippet.liveBroadcastContent;
         const det = x.liveStreamingDetails || {};
-        if (st === 'upcoming') {
-          nUpcoming++;
-          ignoredUpcoming.push({ title: x.snippet.title, at: det.scheduledStartTime });
-        } else if (st === 'live') {
-          if (isRealLive(x)) lives.push(toLiveItem(x));
-          else {
-            nEnded++;
-            ignoredEnded.push({ title: x.snippet.title, at: det.actualEndTime });
-          }
-        } else nNormal++;
+        if (st === 'upcoming') ignoredUpcoming.push({ title: x.snippet.title, at: det.scheduledStartTime });
+        else if (isRealLive(x)) lives.push(toItem(x));
+        else if (st === 'live') ignoredEnded.push({ title: x.snippet.title, at: det.actualEndTime });
+        else nNormal++;
       }
     }
-    // 파이프라이닝: 다음 페이지 목록을 받는 동안, 직전 페이지의 상태 확인(videos.list)을 동시에 진행
-    let pending = null;
-    let remaining = SCAN_COUNT;
-    while (remaining > 0) {
-      const q = { part: 'contentDetails', playlistId: uploadsId, maxResults: Math.min(50, remaining) };
+    // 다음 페이지 목록을 받는 동안, 직전 페이지의 상태 확인(videos.list)을 동시에 진행
+    let pending = null, pageToken;
+    for (let remaining = SCAN_COUNT; remaining > 0; ) {
+      const q = {
+        part: 'contentDetails', playlistId: 'UU' + channelId.slice(2), maxResults: Math.min(50, remaining),
+        fields: 'nextPageToken,items/contentDetails/videoId'
+      };
       remaining -= q.maxResults;
       if (pageToken) q.pageToken = pageToken;
       const [pl, prev] = await Promise.all([yt('playlistItems', q), pending]);
+      pending = null;
       if (prev) {
         processVideos(prev);
-        if (matchFn && lives.some(matchFn)) { pending = null; break; } // 찾았으면 더 안 뒤짐
+        if (matchFn && lives.some(matchFn)) { full = false; break; } // 찾았으면 더 안 뒤짐
       }
-      const ids = (pl.items || [])
-        .map(x => x.contentDetails && x.contentDetails.videoId)
-        .filter(Boolean);
+      const ids = (pl.items || []).map(x => x.contentDetails && x.contentDetails.videoId).filter(Boolean);
       pages++;
       scanned += ids.length;
-      pending = ids.length
-        ? yt('videos', { part: 'snippet,liveStreamingDetails', id: ids.join(',') })
-        : null;
+      pending = fetchVideos(ids);
       pageToken = pl.nextPageToken;
       if (!pageToken) break;
     }
     if (pending) processVideos(await pending);
+    setCache(snapKey, { lives, scan: SCAN_COUNT, full }, SNAPSHOT_TTL);
     dbg('uploads 확인 영상 수: ' + scanned + ' (요청 ' + pages + '회)');
-    dbg('상태별: 예정 ' + nUpcoming + ' (무시) / 종료됨 ' + nEnded + ' (무시) / 일반 ' + nNormal + ' / 라이브 ' + lives.length);
+    dbg('상태별: 예정 ' + ignoredUpcoming.length + ' (무시) / 종료됨 ' + ignoredEnded.length +
+      ' (무시) / 일반 ' + nNormal + ' / 라이브 ' + lives.length);
     return lives;
   }
-  // ---------- 방법 2 (비싸다, 100 quota): search.list ----------
-  async function getLiveFromSearch(channelId) {
-    const d = await yt('search', {
-      part: 'snippet', channelId, eventType: 'live', type: 'video', maxResults: 50
-    });
-    const items = d.items || [];
-    const ids = items.map(v => v.id && v.id.videoId).filter(Boolean).slice(0, 50);
-    const out = [];
-    if (ids.length) {
-      // search 결과에는 종료 여부/시청자 정보가 없어서 videos.list로 보강 (1 quota)
-      const vd = await yt('videos', { part: 'snippet,liveStreamingDetails', id: ids.join(',') });
-      for (const x of (vd.items || [])) if (isRealLive(x)) out.push(toLiveItem(x));
+
+  // ---------- 방법 2·3 (귀하다: search.list는 하루 100회 별도 한도) ----------
+  // q 없음: 이 채널의 라이브를 search로 조회
+  // q 있음: channelId + eventType=live 조합이 라이브를 못 돌려주는 경우의 우회.
+  //         전체 유튜브에서 키워드로 찾은 뒤 이 채널 것만 걸러낸다.
+  async function getLiveFromSearch(channelId, q) {
+    const label = q ? '키워드 search' : 'search';
+    const cacheKey = 'yt_srch_' + channelId + (q ? '_q_' + norm(q) : '');
+    const saved = debugMode ? null : getCache(cacheKey);
+    const reused = !!saved && Date.now() - saved.ts < (forceRefresh ? SEARCH_TTL_FORCE : SEARCH_TTL);
+    let ids = reused ? saved.ids : null;
+    if (!ids) {
+      const d = await yt('search', {
+        part: 'snippet', eventType: 'live', type: 'video', maxResults: 50,
+        fields: 'items(id/videoId,snippet/channelId)',
+        ...(q ? { q } : { channelId })
+      });
+      ids = (d.items || [])
+        .filter(v => v.id && v.id.videoId && (!q || (v.snippet && v.snippet.channelId === channelId)))
+        .map(v => v.id.videoId);
+      setCache(cacheKey, { ids, ts: Date.now() }, SEARCH_TTL);
     }
-    dbg('search 라이브: ' + items.length + '개 → 실제 진행 중 ' + out.length + '개');
+    // search 결과에는 종료 여부/시청자 정보가 없어서 videos.list로 보강 (1 quota)
+    const out = (await fetchVideos(ids)).filter(isRealLive).map(toItem);
+    dbg(label + (reused ? ' (저장된 결과)' : '') + ': 이 채널 ' + ids.length + '개 → 실제 진행 중 ' + out.length + '개');
     return out;
   }
-  // ---------- 방법 3 (비싸다, 100 quota): channelId 없이 키워드(q)로 search ----------
-  // channelId + eventType=live 조합이 라이브를 못 돌려주는 경우의 우회법.
-  // 전체 유튜브에서 키워드로 라이브를 찾은 뒤, 결과를 이 채널 것만 걸러낸다.
-  async function getLiveFromKeywordSearch(channelId, q) {
-    const d = await yt('search', {
-      part: 'snippet', q, eventType: 'live', type: 'video', maxResults: 50
-    });
-    const items = (d.items || []).filter(v => v.snippet && v.snippet.channelId === channelId);
-    const ids = items.map(v => v.id && v.id.videoId).filter(Boolean);
-    const out = [];
-    if (ids.length) {
-      const vd = await yt('videos', { part: 'snippet,liveStreamingDetails', id: ids.join(',') });
-      for (const x of (vd.items || [])) if (isRealLive(x)) out.push(toLiveItem(x));
+
+  // ---------- 응답 / 이동 ----------
+  // 지도(my-livecam-map)가 숨은 iframe으로 열어 postMessage로 결과를 받는다.
+  // 성공: { ok:true, videoId, title, cached, state:'live', liveStart, viewers }  (state가 없으면 확인하지 못한 ID)
+  // 실패: { ok:false, error:'no_live'|'quota'|'keyword_required'|'exception', message, titles? }
+  function respondJson(obj) {
+    if (window.parent !== window) {
+      window.parent.postMessage({ type: 'live-redirect-result', ...obj }, '*');
     }
-    dbg('키워드 search: 전체 ' + (d.items || []).length + '개 중 이 채널 ' + items.length + '개 → 실제 진행 중 ' + out.length + '개');
-    return out;
+    // 제목·키워드에 섞인 태그가 실행되지 않도록 반드시 텍스트로만 출력
+    document.body.style.display = 'block';
+    document.body.textContent = JSON.stringify(obj);
   }
-  // ---------- 필터 ----------
-  const keywordN = norm(keywordParam);
-  const excludesN = excludeParam
-    ? excludeParam.split(',').map(s => norm(s)).filter(Boolean)
-    : [];
-  function matches(v) {
-    const t = norm(v.snippet && v.snippet.title);
-    if (keywordN && !t.includes(keywordN)) return false;
-    for (const ex of excludesN) if (t.includes(ex)) return false;
-    return true;
+  function respondVideo(v, cached) {
+    const o = { ok: true, videoId: v.id, title: v.title || null, cached: !!cached };
+    if (!v.unverified) {
+      o.state = 'live';
+      o.liveStart = v.start ? new Date(v.start).toISOString() : null;
+      o.viewers = v.viewers;
+    }
+    respondJson(o);
   }
+  const watchUrl = id => 'https://www.youtube.com/watch?v=' + encodeURIComponent(id);
+  // byUser: 목록에서 직접 누른 경우 → 뒤로 가기로 목록에 돌아올 수 있게 기록을 남긴다.
+  // 자동 이동은 replace → 뒤로 가기가 이 페이지에 걸려 다시 튕기지 않게 한다.
+  function goToVideo(id, byUser) {
+    const go = url => byUser ? location.assign(url) : location.replace(url);
+    if (embedMode) {
+      go('https://www.youtube.com/embed/' + encodeURIComponent(id) + '?autoplay=1&mute=1&playsinline=1&rel=0');
+      return;
+    }
+    if (!/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) { go(watchUrl(id)); return; }
+    // 모바일: 앱을 먼저 열고, 앱이 안 열렸을 때만(페이지가 계속 보일 때) 웹으로 이동
+    if (!byUser) {
+      mainEl.innerHTML = '<div class="loading-text" style="margin-top:16px">YouTube 앱으로 여는 중...</div>' +
+        `<a class="retry-btn" href="${escHtml(watchUrl(id))}">웹에서 열기</a>`;
+    }
+    const timer = setTimeout(() => { stop(); go(watchUrl(id)); }, 1500);
+    const onHide = () => { if (document.hidden) stop(); };
+    function stop() {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', stop);
+    }
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', stop);
+    location.href = 'vnd.youtube://' + id;
+  }
+  function openVideo(v, cached) {
+    if (jsonMode) respondVideo(v, cached);
+    else goToVideo(v.id);
+  }
+
   // ---------- 화면 ----------
   function itemsHtml(lives) {
-    return lives.map(v => {
-      const vid = v.id.videoId;
-      const title = v.snippet.title || '';
-      const thumb = (v.snippet.thumbnails && v.snippet.thumbnails.medium && v.snippet.thumbnails.medium.url) || '';
-      return `<a class="live-item" href="javascript:void(0)" onclick="goToVideo('${escHtml(vid)}')">
-        <img class="thumb" src="${escHtml(thumb)}" alt="">
+    return lives.map(v => `<a class="live-item" href="${escHtml(watchUrl(v.id))}" data-vid="${escHtml(v.id)}">
+        <img class="thumb" src="${escHtml(v.thumb)}" alt="" loading="lazy">
         <div class="live-info">
-          <div class="live-title">${escHtml(title)}</div>
+          <div class="live-title">${escHtml(v.title)}</div>
           <div class="loading-text" style="margin-top:2px;font-size:11px">${escHtml(liveMeta(v))}</div>
           <span class="badge-live">LIVE</span>
         </div>
-      </a>`;
-    }).join('');
+      </a>`).join('');
   }
+  mainEl.addEventListener('click', e => {
+    const a = e.target.closest('a[data-vid]');
+    if (!a || e.ctrlKey || e.metaKey || e.shiftKey) return; // 새 탭으로 열기는 브라우저에 맡김
+    e.preventDefault();
+    goToVideo(a.dataset.vid, true);
+  });
   function showList(lives, note) {
-    if (jsonMode) {
-      const v = lives[0];
-      if (v && v.id && v.id.videoId) {
-        respondJson({
-          ok: true,
-          videoId: v.id.videoId,
-          title: v.snippet && v.snippet.title,
-          cached: false,
-          note: note || ''
-        });
-      } else {
-        respondJson({ ok: false, error: 'no_live', message: note || '라이브 없음' });
-      }
-      return;
-    }
-    const items = itemsHtml(lives);
     mainEl.innerHTML =
-      `<div class="loading-text" style="margin-top:0;margin-bottom:4px;color:#666">${escHtml(note)}</div>` +
-      `<div class="live-list">${items}</div>`;
+      `<div class="loading-text" style="margin-top:0;margin-bottom:4px;color:#888">${escHtml(note)}</div>` +
+      `<div class="live-list">${itemsHtml(lives)}</div>` + debugHtml();
   }
-  function pickAndGo(video, cacheKey, fromCache) {
-    const videoId = video.id.videoId;
-    const title = video.snippet && video.snippet.title;
-    setCache(cacheKey, { videoId, title });
-    if (jsonMode) {
-      respondJson({ ok: true, videoId, title, cached: !!fromCache });
-      return;
-    }
-    goToVideo(videoId);
-  }
-  function debugHtml(extraTitles) {
+  function debugHtml() {
     if (!debugMode) return '';
     const lines = debugLog.slice();
-    if (extraTitles && extraTitles.length) {
-      lines.push('가져온 라이브 제목:');
-      extraTitles.forEach(t => lines.push(' - ' + t));
-    }
-    if (ignoredUpcoming.length) {
-      lines.push('예정으로 무시됨 ' + ignoredUpcoming.length + '개:');
-      ignoredUpcoming.slice(0, 30).forEach(u =>
-        lines.push(' - ' + u.title + (u.at ? '  [예정 ' + fmtTime(u.at) + ']' : '')));
-    }
-    if (ignoredEnded.length) {
-      lines.push('종료됨으로 무시됨 ' + ignoredEnded.length + '개:');
-      ignoredEnded.slice(0, 30).forEach(u =>
-        lines.push(' - ' + u.title + (u.at ? '  [종료 ' + fmtTime(u.at) + ']' : '')));
-    }
+    const add = (label, list, word) => {
+      if (!list.length) return;
+      lines.push(label + ' ' + list.length + '개:');
+      list.slice(0, 30).forEach(u => lines.push(' - ' + u.title + (u.at ? '  [' + word + ' ' + fmtTime(u.at) + ']' : '')));
+    };
+    add('예정으로 무시됨', ignoredUpcoming, '예정');
+    add('종료됨으로 무시됨', ignoredEnded, '종료');
     return '<div class="debug">' + lines.map(escHtml).join('<br>') + '</div>';
   }
-  function showNoLive(message, titles, others) {
+  const channelBtn = () => channelName
+    ? `<a class="retry-btn" href="${escHtml(channelUrl)}" target="_blank" rel="noopener">채널 바로가기</a>` : '';
+  function showNoLive(message, others) {
     if (jsonMode) {
-      respondJson({ ok: false, error: 'no_live', message: message, titles: titles || [] });
+      respondJson({ ok: false, error: 'no_live', message, titles: others.map(describe) });
       return;
     }
-    // 라이브는 있는데 키워드만 안 맞는 경우, 실제 제목을 항상 보여줘서 키워드를 고를 수 있게 함
-    // 아래에 "다른 라이브" 목록이 이미 나오면 제목 텍스트는 중복이라 생략
-    const hasOthers = !!(others && others.length);
-    const titleBlock = (!hasOthers && titles && titles.length)
-      ? '<div class="debug">이 채널에서 현재 방송 중인 라이브 제목:<br>' +
-        titles.map(t => ' - ' + escHtml(t)).join('<br>') + '</div>'
-      : '';
     mainEl.innerHTML = `<div class="error-box">
       <div class="error-title">현재 라이브 없음</div>
       <div class="error-msg">${escHtml(message)}</div>
-      ${debugMode ? debugHtml(hasOthers ? [] : titles) : titleBlock}
-      <a class="retry-btn" href="https://www.youtube.com/${escHtml(channelParam)}" target="_blank">채널 바로가기</a>
+      ${debugHtml()}
+      ${channelBtn()}
     </div>` +
-    (others && others.length
+    (others.length
       ? '<div class="loading-text" style="margin:20px 0 4px;color:#888">이 채널의 다른 라이브 · 클릭하면 열려요</div>' +
         '<div class="live-list" style="margin-top:8px">' + itemsHtml(others) + '</div>'
       : '');
   }
-  function showError(message) {
+  // quota는 태평양시 자정에 초기화 (한국 시간 오후 4시, 서머타임이 아닐 땐 오후 5시)
+  function quotaResetText() {
+    const la = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
+    const left = DAY - (la.getHours() * HOUR + la.getMinutes() * MIN);
+    return fmtTime(Math.round((Date.now() + left) / HOUR) * HOUR);
+  }
+  function showError(e) {
+    const message = (e && e.message) || String(e);
+    const quota = !!(e && e.quota);
     if (jsonMode) {
-      respondJson({ ok: false, error: 'exception', message: message });
+      respondJson({ ok: false, error: quota ? 'quota' : 'exception', message });
       return;
     }
-    let hint = '';
-    if (/quota|rateLimitExceeded|quotaExceeded/i.test(message)) {
-      hint = '<div class="error-msg" style="margin-top:10px;color:#c9a227">' +
-        '💡 YouTube API 일일 quota가 소진됐습니다. 한국 시간 오후 4시경(태평양시 자정)에 초기화됩니다. ' +
-        '그 전에는 URL에 &amp;video=영상ID 를 지정하면 quota 1만 쓰고 바로 연결됩니다.</div>';
-    }
+    const hint = quota
+      ? '<div class="error-msg" style="margin-top:10px;color:#c9a227">💡 YouTube API 한도가 소진됐습니다. ' +
+        escHtml(quotaResetText()) + '쯤 초기화됩니다. 그 전에는 URL에 &amp;video=영상ID 를 지정하면 바로 열립니다.</div>'
+      : '';
     mainEl.innerHTML = `<div class="error-box">
       <div class="error-title">오류 발생</div>
       <div class="error-msg">${escHtml(message)}</div>
       ${hint}
       ${debugHtml()}
-      <a class="retry-btn" href="javascript:location.reload()">다시 시도</a>
-      <a class="retry-btn" href="https://www.youtube.com/${escHtml(channelParam)}" target="_blank">채널 바로가기</a>
+      <button type="button" class="retry-btn" onclick="location.reload()">다시 시도</button>
+      ${channelBtn()}
     </div>`;
   }
+
   // ---------- 메인 ----------
-  async function run() {
-    try {
-      if (!channelParam) throw new Error('URL에 ?channel=@채널명 을 추가해주세요');
-      if (!API_KEY || API_KEY === 'YOUR_API_KEY_HERE') throw new Error('API 키를 설정해주세요');
-      const channelId = await getChannelId(channelParam);
-      const cacheKey =
-        'yt_live_' + channelId +
-        (keywordParam ? '_' + keywordParam : '') +
-        (excludeParam ? '_ex_' + excludeParam : '');
-      // 키워드(또는 exclude)가 없으면 자동 이동하지 않음 (any=1 이면 허용)
-      const needKeyword = !keywordN && excludesN.length === 0 && !anyMode;
-      // 0) video 파라미터로 직접 지정한 경우: 방송 중이면 바로 사용
-      if (videoParam) {
-        try {
-          const vd = await yt('videos', { part: 'snippet', id: videoParam });
-          const it = vd.items && vd.items[0];
-          if (it && it.snippet.liveBroadcastContent === 'live') {
-            pickAndGo({ id: { videoId: it.id }, snippet: it.snippet }, cacheKey, false);
-            return;
-          }
-          dbg('video=' + videoParam + ' 은(는) 현재 방송 중이 아님 → 제목 검색으로 진행');
-        } catch (e) {
-          dbg('video 확인 실패: ' + e.message);
-        }
-      }
-      // 1) 캐시 (키워드 없이 들어온 경우엔 캐시로 자동 이동하지 않음)
-      if (!forceRefresh && !needKeyword) {
-        const cached = getCache(cacheKey);
-        if (cached && cached.videoId) {
-          let stillLive = false;
-          try {
-            stillLive = await isStillLive(cached.videoId);
-          } catch (e) {
-            // quota 등 오류면 캐시를 지우지 말고 일단 캐시된 영상으로 진행
-            dbg('캐시 검증 실패(캐시 사용): ' + e.message);
-            stillLive = true;
-          }
-          if (stillLive) {
-            if (jsonMode) {
-              respondJson({
-                ok: true,
-                videoId: cached.videoId,
-                title: cached.title || null,
-                cached: true
-              });
-              return;
-            }
-            goToVideo(cached.videoId);
-            return;
-          }
-          try { localStorage.removeItem(cacheKey); } catch (_) {}
-        }
-      } else {
-        try { localStorage.removeItem(cacheKey); } catch (_) {}
-      }
-      // 2) 싼 방법(업로드 목록)으로 먼저 찾기
-      const errors = [];
-      let lives = [];
+  async function findAndOpen() {
+    // 0) video 직접 지정: 방송 중이면 바로 사용 (채널 조회보다 먼저)
+    if (videoParam) {
       try {
-        // 키워드 없이 들어온 경우엔 early stop 없이 전부 훑어서 제목 목록을 보여줌
-        if (SCAN_COUNT > 0) {
-          lives = await getLiveFromUploads(channelId, needKeyword ? null : matches);
-        } else {
-          dbg('uploads 스캔 생략 (scan=0)');
-        }
+        const v = await fetchIfLive(videoParam);
+        if (v) { openVideo(v); return; }
+        dbg('video=' + videoParam + ' 은(는) 현재 방송 중이 아님 → 제목 검색으로 진행');
       } catch (e) {
-        errors.push(e);
-        dbg('uploads 실패: ' + e.message);
+        // 한도 초과로 확인만 못 한 경우: 어차피 검색도 안 되므로 지정한 영상을 그대로 연다
+        if (e.quota) { openVideo({ id: videoParam, unverified: true }); return; }
+        dbg('video 확인 실패: ' + e.message);
       }
-      let hits = lives.filter(matches);
-      // 3) 못 찾았을 때만 비싼 search 호출 (100 quota)
-      if (hits.length === 0) {
+    }
+    if (!channelName) throw new Error(videoParam ? '지정한 영상이 현재 방송 중이 아닙니다' : 'URL에 ?channel=@채널명 을 추가해주세요');
+
+    const channelId = await getChannelId();
+    const cacheKey = 'yt_live_' + channelId +
+      (keywordParam ? '_' + keywordParam : '') +
+      (excludeParam ? '_ex_' + excludeParam : '');
+    // 키워드(또는 exclude)가 없으면 자동 이동하지 않음 (any=1 이면 허용)
+    const needKeyword = !keywordN && !excludesN.length && !anyMode;
+    const choose = v => { setCache(cacheKey, { videoId: v.id, title: v.title }, LIVE_TTL); openVideo(v); };
+
+    // 1) 저장된 영상 ID가 아직 방송 중이면 바로 사용
+    if (forceRefresh || needKeyword) dropCache(cacheKey);
+    else {
+      const cached = getCache(cacheKey);
+      if (cached && cached.videoId) {
         try {
-          const extra = await getLiveFromSearch(channelId);
-          const seen = new Set(lives.map(v => v.id.videoId));
-          for (const v of extra) {
-            if (!seen.has(v.id.videoId)) {
-              lives.push(v);
-              seen.add(v.id.videoId);
-            }
-          }
-          hits = lives.filter(matches);
+          const v = await fetchIfLive(cached.videoId);
+          if (v) { openVideo(v, true); return; }
+          dropCache(cacheKey);
         } catch (e) {
-          errors.push(e);
-          dbg('search 실패: ' + e.message);
-        }
-      }
-      // 3.5) 그래도 없으면: channelId 없이 키워드(q)로 search → 이 채널 것만 걸러서 사용
-      //      (앞 단계에서 에러가 없었을 때만 — quota 초과 상태에서 또 부르지 않기 위해)
-      if (hits.length === 0 && keywordParam && errors.length === 0) {
-        try {
-          const extra2 = await getLiveFromKeywordSearch(channelId, rawKeyword.trim());
-          const seen2 = new Set(lives.map(v => v.id.videoId));
-          for (const v of extra2) {
-            if (!seen2.has(v.id.videoId)) {
-              lives.push(v);
-              seen2.add(v.id.videoId);
-            }
-          }
-          hits = lives.filter(matches);
-        } catch (e) {
-          errors.push(e);
-          dbg('키워드 search 실패: ' + e.message);
-        }
-      }
-      lives.sort(rankSort);
-      hits = lives.filter(matches);
-      const titles = lives.map(describe);
-      dbg('전체 라이브 ' + lives.length + '개 / 조건 일치 ' + hits.length + '개');
-      // 4) 결과 없음: 에러가 있었다면 "라이브 없음"이 아니라 에러를 보여준다
-      if (hits.length === 0) {
-        dbg('못 찾음 → 더 깊이: &scan=100 (느림/quota 소모), 확실한 지정: &video=영상ID');
-        if (errors.length > 0) {
-          throw new Error(errors.map(e => e.message).join(' | '));
-        }
-        if (lives.length === 0) {
-          showNoLive(channelParam + ' 채널에 진행 중인 라이브가 없습니다.', titles);
-        } else {
-          // 지도 해석용(json)은 엉뚱한 캠이 캐시되지 않도록 절대 다른 라이브로 넘어가지 않음
-          if (fallbackOpen && !jsonMode) {
-            goToVideo(lives[0].id.videoId);
-            return;
-          }
-          showNoLive(
-            keywordParam
-              ? `"${keywordParam}" 키워드에 맞는 라이브가 없습니다.`
-              : '제외 조건에 맞는 라이브가 없습니다.',
-            titles,
-            lives
-          );
-        }
-        return;
-      }
-      // 4.5) 키워드 없음 → 자동 이동 금지. 목록만 보여주거나 JSON으로 제목만 반환
-      if (needKeyword) {
-        if (jsonMode) {
-          respondJson({
-            ok: false,
-            error: 'keyword_required',
-            message: 'keyword 파라미터가 필요합니다 (자동 선택 안 함)',
-            titles: hits.map(v => v.snippet && v.snippet.title)
-          });
-        } else {
-          showList(hits, '키워드가 지정되지 않아 자동 이동하지 않습니다 · 아래에서 직접 선택하거나 &keyword= 를 추가하세요');
-        }
-        return;
-      }
-      // 5) 정확 일치 최우선
-      if (keywordN && excludesN.length === 0) {
-        const exact = hits.find(v => norm(v.snippet.title) === keywordN);
-        if (exact) {
-          pickAndGo(exact, cacheKey, false);
+          // quota 등 오류면 캐시를 지우지 말고 일단 저장된 영상으로 진행
+          dbg('캐시 검증 실패(캐시 사용): ' + e.message);
+          openVideo({ id: cached.videoId, title: cached.title, unverified: true }, true);
           return;
         }
       }
-      // 6) 1개면 바로 이동
-      if (hits.length === 1) {
-        pickAndGo(hits[0], cacheKey, false);
-        return;
-      }
-      // 6.5) 시청자 수가 잡히는 라이브가 딱 하나면 그게 진짜 라이브 → 자동 선택
-      //      pick=latest 이면 정렬 1순위(시청자 있음 → 최근 시작)를 자동 선택
-      const withViewers = hits.filter(v => viewersOf(v) != null);
-      if (pickLatest || withViewers.length === 1) {
-        pickAndGo(pickLatest ? hits[0] : withViewers[0], cacheKey, false);
-        return;
-      }
-      // 7) 여러 개
-      if (embedMode || jsonMode) {
-        pickAndGo(hits[0], cacheKey, false);
-        return;
-      }
-      const note = keywordParam
-        ? `"${keywordParam}" 관련 라이브 ${hits.length}개`
-        : (excludeParam
-            ? `제외 필터 적용 · 라이브 ${hits.length}개`
-            : `라이브 ${hits.length}개 — 선택해주세요`);
-      showList(hits, note);
-    } catch (e) {
-      showError(e.message || String(e));
     }
+
+    // 2) 업로드 목록 → 3) search → 3.5) 키워드 search 순서로, 못 찾았을 때만 다음 단계
+    const errors = [];
+    let lives = [];
+    const hasHit = () => lives.some(matches);
+    async function step(name, fn) {
+      try { lives = mergeLives(lives, await fn()); }
+      catch (e) { e.step = name; errors.push(e); dbg(name + ' 실패: ' + e.message); }
+    }
+    if (SCAN_COUNT > 0) {
+      // 키워드 없이 들어온 경우엔 중간에 멈추지 않고 전부 훑어서 제목 목록을 보여줌
+      await step('uploads', () => getLiveFromUploads(channelId, needKeyword ? null : matches));
+    } else dbg('uploads 스캔 생략 (scan=0)');
+    // 기본 한도가 소진됐으면 search 결과도 확인할 수 없으므로 부르지 않는다
+    if (!hasHit() && !errors.some(e => e.quota)) await step('search', () => getLiveFromSearch(channelId));
+    if (!hasHit() && keywordParam && !errors.length) {
+      await step('키워드 search', () => getLiveFromSearch(channelId, rawKeyword.trim()));
+    }
+    lives.sort(rankSort);
+    const hits = lives.filter(matches);
+    dbg('전체 라이브 ' + lives.length + '개 / 조건 일치 ' + hits.length + '개');
+
+    // 4) 결과 없음: 에러가 있었다면 "라이브 없음"이 아니라 에러를 보여준다
+    if (!hits.length) {
+      dbg('못 찾음 → 더 깊이: &scan=100 (느림/quota 소모), 확실한 지정: &video=영상ID');
+      // search 한도만 소진되고 최근 영상은 정상 확인한 경우는 "라이브 없음"으로 답한다.
+      // (quota로 답하면 지도가 24시간 동안 다시 확인하지 않아, 새로 시작한 방송도 놓친다)
+      const searchOnly = errors.length > 0 && SCAN_COUNT > 0 && errors.every(e => e.quota && e.step !== 'uploads');
+      if (errors.length && !searchOnly) {
+        const err = new Error(errors.map(e => e.message).join(' | '));
+        err.quota = errors.some(e => e.quota);
+        throw err;
+      }
+      // 지도 해석용(json)은 엉뚱한 캠이 저장되지 않도록 절대 다른 라이브로 넘어가지 않음
+      if (lives.length && fallbackOpen && !jsonMode) { goToVideo(lives[0].id); return; }
+      showNoLive(
+        (!lives.length ? channelParam + ' 채널에 진행 중인 라이브가 없습니다.'
+          : keywordParam ? `"${keywordParam}" 키워드에 맞는 라이브가 없습니다.`
+          : '제외 조건에 맞는 라이브가 없습니다.') +
+        (searchOnly ? ' (오늘 검색 한도가 소진되어 최근 영상만 확인했습니다)' : ''),
+        lives
+      );
+      return;
+    }
+    // 4.5) 키워드 없음 → 자동 이동 금지. 목록만 보여주거나 JSON으로 제목만 반환
+    if (needKeyword) {
+      if (jsonMode) {
+        respondJson({
+          ok: false,
+          error: 'keyword_required',
+          message: 'keyword 파라미터가 필요합니다 (자동 선택 안 함)',
+          titles: hits.map(v => v.title)
+        });
+      } else {
+        showList(hits, '키워드가 지정되지 않아 자동 이동하지 않습니다 · 아래에서 직접 선택하거나 &keyword= 를 추가하세요');
+      }
+      return;
+    }
+    // 5) 제목 정확 일치 최우선
+    const exact = keywordN && !excludesN.length && hits.find(v => norm(v.title) === keywordN);
+    if (exact) { choose(exact); return; }
+    // 6) 1개뿐이거나 pick=latest, 또는 embed/json → 정렬 1순위
+    //    시청자 수가 잡히는 라이브가 딱 하나면 그것도 정렬 1순위라 그대로 선택된다
+    const withViewers = hits.filter(v => v.viewers != null).length;
+    if (hits.length === 1 || pickLatest || withViewers === 1 || embedMode || jsonMode) { choose(hits[0]); return; }
+    // 7) 여러 개 → 목록
+    showList(hits, keywordParam ? `"${keywordParam}" 관련 라이브 ${hits.length}개`
+      : excludeParam ? `제외 필터 적용 · 라이브 ${hits.length}개`
+      : `라이브 ${hits.length}개 — 선택해주세요`);
   }
-  run();
+  findAndOpen().catch(showError);
 </script>
 </body>
 </html>
